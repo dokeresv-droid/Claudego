@@ -297,7 +297,7 @@ class MonniService : AccessibilityService() {
         setState(State.WAIT_DIALOG_2)
     }
 
-    private fun pickSleeper(all: List<T>, title: T?) {
+    private fun pickSleeperX(all: List<T>, title: T?) {
         if (title == null) return
         if (!title.text.contains(substitute, true)) {
             note("не то окно, закрываю")
