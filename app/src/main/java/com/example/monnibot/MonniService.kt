@@ -594,6 +594,137 @@ class MonniService : AccessibilityService() {
         lastSwipeAt = now
         scrollTries++
     }
+        private var scrAt = 0L
+    private var scrSig = ""
+    private var scrNoChange = 0
+    private var scrForward = true
+    private var scrTurned = false
+
+    private fun doScroll2(m: Int, forward: Boolean, rows: List<T>, title: T): Boolean {
+        val dm = resources.displayMetrics
+        val yTop = rows.firstOrNull()?.cy ?: (title.cy + 400)
+        val yBot = rows.lastOrNull()?.cy ?: (title.cy + 1000)
+        val x = dm.widthPixels / 2
+        if (m == 0) {
+            val list = mutableListOf<AccessibilityNodeInfo>()
+            findScrollers(rootInActiveWindow, list)
+            val p = rows.firstOrNull() ?: return false
+            var best: AccessibilityNodeInfo? = null
+            var bestArea = Long.MAX_VALUE
+            for (s in list) {
+                val r = Rect()
+                s.getBoundsInScreen(r)
+                if (r.contains(p.cx, p.cy)) {
+                    val a = r.width().toLong() * r.height().toLong()
+                    if (a < bestArea) {
+                        bestArea = a
+                        best = s
+                    }
+                }
+            }
+            if (best == null) return false
+            val act = if (forward) AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
+            else AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
+            return best.performAction(act)
+        }
+        val from = if (forward) yBot else yTop
+        val to = if (forward) yTop else yBot
+        return when (m) {
+            1 -> gestureSwipe(x, from, to, 500, 1)
+            2 -> gestureSwipe(x, from, to, 250, 1)
+            else -> gestureSwipe((dm.widthPixels * 0.8).toInt(), from, to, 800, 8)
+        }
+    }
+
+    private fun pickSleeper(all: List<T>, title: T?) {
+        if (title == null) return
+        if (!title.text.contains(substitute, true)) {
+            note("не то окно, закрываю")
+            performGlobalAction(GLOBAL_ACTION_BACK)
+            setState(State.IDLE)
+            return
+        }
+        val scope = dialogScope(title, all)
+        val now = SystemClock.uptimeMillis()
+        if (scrollTries == 0) {
+            seenNames.clear()
+            method = 0
+            everMoved = false
+            scrAt = 0L
+            scrSig = ""
+            scrNoChange = 0
+            scrForward = true
+            scrTurned = false
+        }
+        val rows = scope.filter { isLv(it.text) && it.cy > title.cy }.sortedBy { it.cy }
+        val names = rows.mapNotNull { nameAbove(scope, it)?.text }
+        seenNames.addAll(names)
+        val sig = names.joinToString("|")
+        val want = norm(sleeper)
+        val hit = scope.firstOrNull {
+            it.cy > title.cy &&
+                (norm(it.text) == want || (it.text.contains(",") && norm(it.text).startsWith(want)))
+        }
+        if (hit != null) {
+            if (scrAt != 0L && now - scrAt < 700) return
+            val lvRow = scope.firstOrNull {
+                isLv(it.text) && abs(it.r.left - hit.r.left) < 60 && (it.cy - hit.cy) in 15..140
+            }
+            val target = lvRow ?: hit
+            note("вернул $sleeper")
+            tap(target.cx, target.cy)
+            owedSleeper = ""
+            owedSub = ""
+            setState(State.COOLDOWN)
+            return
+        }
+
+        fun issue() {
+            doScroll2(method, scrForward, rows, title)
+            scrAt = now
+            scrSig = sig
+            scrollTries++
+        }
+
+        if (scrollTries == 0) {
+            note("в списке: " + names.take(6).joinToString(", "))
+            issue()
+            return
+        }
+        if (sig != scrSig) {
+            if (!everMoved) note("список поехал, способ $method")
+            everMoved = true
+            scrNoChange = 0
+            if (now - scrAt < 500) return
+            issue()
+            return
+        }
+        if (now - scrAt < 2500) return
+        scrNoChange++
+        if (scrNoChange < 2) {
+            issue()
+            return
+        }
+        scrNoChange = 0
+        if (!everMoved) {
+            note("способ $method не двигает список")
+            method++
+            if (method > 3) {
+                failReturn()
+                return
+            }
+            issue()
+            return
+        }
+        if (!scrTurned) {
+            scrTurned = true
+            scrForward = false
+            note("конец списка, ищу в обратную сторону")
+            issue()
+            return
+        }
+        failReturn()
+    }
     // ---------- diagnostics ----------
 
     fun diagnose() {
