@@ -344,7 +344,106 @@ class MonniService : AccessibilityService() {
             scrollForward = !scrollForward
         }
     }
+         private fun norm(s: String) = s.lowercase().filter { it.isLetterOrDigit() }
 
+    private fun swipeSlow(x: Int, y1: Int, y2: Int) {
+        val p = Path().apply {
+            moveTo(x.toFloat(), y1.toFloat())
+            lineTo(x.toFloat(), y2.toFloat())
+        }
+        val g = GestureDescription.Builder()
+            .addStroke(GestureDescription.StrokeDescription(p, 0, 600))
+            .build()
+        dispatchGesture(g, null, null)
+    }
+
+    private val seenNames = LinkedHashSet<String>()
+    private var lastSwipeAt = 0L
+    private var lastSig = ""
+    private var stagnant = 0
+    private var turned = false
+    private var dirFwd = true
+
+    private fun failReturn() {
+        val first = sleeper.substringBefore(' ')
+        note(
+            "не нашёл $sleeper; видел ${seenNames.size} монни; похожие: " +
+                seenNames.filter { it.contains(first, true) }.take(5)
+        )
+        setState(State.IDLE)
+    }
+
+    private fun pickSleeper(all: List<T>, title: T?) {
+        if (title == null) return
+        if (!title.text.contains(substitute, true)) {
+            note("не то окно, закрываю")
+            performGlobalAction(GLOBAL_ACTION_BACK)
+            setState(State.IDLE)
+            return
+        }
+        val scope = dialogScope(title, all)
+        if (scrollTries == 0) {
+            seenNames.clear()
+            lastSwipeAt = 0L
+            lastSig = ""
+            stagnant = 0
+            turned = false
+            dirFwd = true
+        }
+        val rows = scope.filter { isLv(it.text) && it.cy > title.cy }.sortedBy { it.cy }
+        val names = rows.mapNotNull { nameAbove(scope, it)?.text }
+        seenNames.addAll(names)
+        val want = norm(sleeper)
+        val hit = scope.firstOrNull {
+            it.cy > title.cy &&
+                (norm(it.text) == want || (it.text.contains(",") && norm(it.text).startsWith(want)))
+        }
+        val now = SystemClock.uptimeMillis()
+        if (now - lastSwipeAt < 900) return
+        if (hit != null) {
+            val lvRow = scope.firstOrNull {
+                isLv(it.text) && abs(it.r.left - hit.r.left) < 60 && (it.cy - hit.cy) in 15..140
+            }
+            val target = lvRow ?: hit
+            note("вернул $sleeper")
+            tap(target.cx, target.cy)
+            owedSleeper = ""
+            owedSub = ""
+            setState(State.COOLDOWN)
+            return
+        }
+        if (scrollTries == 0) {
+            note("в списке: " + names.take(6).joinToString(", "))
+        }
+        val sig = names.joinToString("|")
+        if (scrollTries > 0) {
+            if (sig == lastSig) stagnant++ else stagnant = 0
+        }
+        lastSig = sig
+        if (stagnant >= 2) {
+            if (!turned) {
+                turned = true
+                dirFwd = false
+                stagnant = 0
+            } else {
+                failReturn()
+                return
+            }
+        }
+        if (scrollTries > 60) {
+            failReturn()
+            return
+        }
+        val yTop = rows.firstOrNull()?.cy ?: (title.cy + 400)
+        val yBot = rows.lastOrNull()?.cy ?: (title.cy + 1000)
+        val dist = ((yBot - yTop) * 0.8).toInt().coerceAtLeast(200)
+        val mid = (yTop + yBot) / 2
+        val x = resources.displayMetrics.widthPixels / 2
+        if (dirFwd) swipeSlow(x, mid + dist / 2, mid - dist / 2)
+        else swipeSlow(x, mid - dist / 2, mid + dist / 2)
+        lastSwipeAt = now
+        scrollTries++
+    }
     // ---------- diagnostics ----------
 
     fun diagnose() {
