@@ -58,6 +58,7 @@ class MonniService : AccessibilityService() {
     private var owedSleeper = ""
     private var owedSub = ""
     private var owedTries = 0
+    private var popupAt = 0L
 
     private val ticker = object : Runnable {
         override fun run() {
