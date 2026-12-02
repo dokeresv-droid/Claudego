@@ -201,6 +201,15 @@ class MonniService : AccessibilityService() {
         val now = SystemClock.uptimeMillis()
         val all = collect(root)
         val title = all.firstOrNull { it.text.startsWith("Кто заменит") }
+                val keep = all.firstOrNull { it.text.startsWith("Копить дальше", true) }
+        if (keep != null) {
+            if (now - popupAt > 1500) {
+                popupAt = now
+                note("закрыл окно с монетами")
+                tap(keep.cx, keep.cy)
+            }
+            return
+        }
         if (state != State.IDLE) {
             val waitingDialog = state == State.WAIT_DIALOG_1 || state == State.WAIT_DIALOG_2
             val limit = if (waitingDialog && title == null) 8000L else 60000L
