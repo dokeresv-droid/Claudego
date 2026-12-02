@@ -78,4 +78,293 @@ class MonniService : AccessibilityService() {
         note("служба подключена")
     }
 
-    override fun onAccessibil
+        override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
+    override fun onInterrupt() {}
+
+    override fun onDestroy() {
+        handler.removeCallbacks(ticker)
+        instance = null
+        super.onDestroy()
+    }
+
+    // ---------- helpers ----------
+
+    private fun setState(s: State) {
+        state = s
+        since = SystemClock.uptimeMillis()
+        scrollTries = 0
+        scrollForward = true
+        endHits = 0
+    }
+
+    private fun topNames(): List<String> {
+        val raw = getSharedPreferences(PREFS, MODE_PRIVATE).getString(KEY_TOP, null)
+        val list = raw?.lines()?.map { it.trim() }?.filter { it.isNotEmpty() } ?: emptyList()
+        return if (list.isEmpty()) DEFAULT_TOP else list
+    }
+
+    private fun collect(n: AccessibilityNodeInfo?, out: MutableList<T> = mutableListOf()): MutableList<T> {
+        if (n == null) return out
+        val s = (n.text ?: n.contentDescription)?.toString()?.trim()
+        if (!s.isNullOrEmpty() && n.isVisibleToUser) {
+            val r = Rect()
+            n.getBoundsInScreen(r)
+            if (!r.isEmpty) out.add(T(s, r, n))
+        }
+        for (i in 0 until n.childCount) collect(n.getChild(i), out)
+        return out
+    }
+
+    private fun isBadge(s: String) = BADGE.matches(s)
+    private fun isLv(s: String) = LV.containsMatchIn(s)
+    private fun isReplace(s: String) = s.equals("Заменить", true)
+
+    private fun tap(x: Int, y: Int) {
+        val p = Path().apply { moveTo(x.toFloat(), y.toFloat()) }
+        val g = GestureDescription.Builder()
+            .addStroke(GestureDescription.StrokeDescription(p, 0, 60))
+            .build()
+        dispatchGesture(g, null, null)
+    }
+
+    private fun swipe(x: Int, y1: Int, y2: Int) {
+        val p = Path().apply {
+            moveTo(x.toFloat(), y1.toFloat())
+            lineTo(x.toFloat(), y2.toFloat())
+        }
+        val g = GestureDescription.Builder()
+            .addStroke(GestureDescription.StrokeDescription(p, 0, 350))
+            .build()
+        dispatchGesture(g, null, null)
+    }
+
+    private fun swipeList(forward: Boolean) {
+        val dm = resources.displayMetrics
+        val a = (dm.heightPixels * 0.72).toInt()
+        val b = (dm.heightPixels * 0.52).toInt()
+        if (forward) swipe(dm.widthPixels / 2, a, b) else swipe(dm.widthPixels / 2, b, a)
+    }
+
+    // null = прокручиваемый список не найден, true/false = результат прокрутки (false = конец списка)
+    private fun scrollList(scope: List<T>, forward: Boolean): Boolean? {
+        val action = if (forward) AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
+        else AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
+        for (lv in scope.filter { isLv(it.text) }) {
+            var cur: AccessibilityNodeInfo? = lv.info
+            var depth = 0
+            while (cur != null && depth < 10) {
+                if (cur.isScrollable ||
+                    cur.actionList.any { it.id == AccessibilityNodeInfo.ACTION_SCROLL_FORWARD }
+                ) {
+                    return cur.performAction(action)
+                }
+                cur = cur.parent
+                depth++
+            }
+        }
+        return null
+    }
+
+    // Ограничивает поиск областью окна «Кто заменит ...», чтобы не цеплять карточки на заднем плане
+    private fun dialogScope(title: T, all: List<T>): List<T> {
+        var cur: AccessibilityNodeInfo? = title.info.parent
+        var best: List<T>? = null
+        var guard = 0
+        while (cur != null && guard < 12) {
+            guard++
+            val d = collect(cur)
+            if (d.any { isReplace(it.text) }) break
+            if (d.count { isLv(it.text) } >= 2) best = d
+            cur = cur.parent
+        }
+        return best ?: all
+    }
+
+    private fun nameAbove(scope: List<T>, lv: T): T? =
+        scope.filter {
+            !isLv(it.text) && !isBadge(it.text) && !it.text.contains("Lv ") &&
+                abs(it.r.left - lv.r.left) < 60 &&
+                (lv.cy - it.cy) in 15..140
+        }.maxByOrNull { it.cy }
+
+    private fun nameOfRow(all: List<T>, rep: T): T? =
+        all.filter {
+            abs(it.cy - rep.cy) < 45 && it.cx < rep.cx &&
+                !isBadge(it.text) && !isReplace(it.text)
+        }.minByOrNull { it.r.left }
+            // ---------- main loop ----------
+
+    private fun step() {
+        val root = rootInActiveWindow ?: return
+        if (root.packageName?.toString() == packageName) return
+        val now = SystemClock.uptimeMillis()
+        val all = collect(root)
+        val title = all.firstOrNull { it.text.startsWith("Кто заменит") }
+        if (state != State.IDLE) {
+            val waitingDialog = state == State.WAIT_DIALOG_1 || state == State.WAIT_DIALOG_2
+            val limit = if (waitingDialog && title == null) 8000L else 60000L
+            if (now - since > limit) {
+                note("тайм-аут ($state), сброс")
+                setState(State.IDLE)
+                return
+            }
+        }
+        when (state) {
+            State.IDLE -> idle(all, title)
+            State.WAIT_DIALOG_1 -> pickSubstitute(all, title)
+            State.WAIT_CLOSE -> if (title == null) setState(State.WAIT_CARD)
+            State.WAIT_CARD -> openBack(all)
+            State.WAIT_DIALOG_2 -> pickSleeper(all, title)
+            State.COOLDOWN -> if (now - since > 1200) setState(State.IDLE)
+        }
+    }
+
+    private fun idle(all: List<T>, title: T?) {
+        if (title != null) {
+            performGlobalAction(GLOBAL_ACTION_BACK)
+            note("закрыл лишнее окно")
+            return
+        }
+        val reps = all.filter { isReplace(it.text) }
+
+        // сначала доделываем незавершённый возврат топового
+        if (owedSleeper.isNotEmpty()) {
+            val nm = all.firstOrNull { it.text.equals(owedSub, true) }
+            val rep = if (nm == null) null else
+                all.firstOrNull { isReplace(it.text) && abs(it.cy - nm.cy) < 45 && it.cx > nm.cx }
+            if (rep != null) {
+                owedTries++
+                if (owedTries > 6) {
+                    note("не вышло вернуть $owedSleeper, отменяю")
+                    owedSleeper = ""
+                    owedSub = ""
+                    return
+                }
+                sleeper = owedSleeper
+                substitute = owedSub
+                note("повторно возвращаю $sleeper")
+                tap(rep.cx, rep.cy)
+                setState(State.WAIT_DIALOG_2)
+                return
+            } else if (reps.isNotEmpty()) {
+                note("не вижу $owedSub, отменяю возврат")
+                owedSleeper = ""
+                owedSub = ""
+            } else {
+                return
+            }
+        }
+
+        val top = topNames()
+        for (s in all.filter { it.text.equals("Спит", true) }) {
+            val rep = reps.filter { it.cy < s.cy && (s.cy - it.cy) < 250 }.maxByOrNull { it.cy } ?: continue
+            val nm = nameOfRow(all, rep) ?: continue
+            if (top.none { it.equals(nm.text, true) }) continue
+            sleeper = nm.text
+            note("уснул $sleeper, меняю")
+            tap(rep.cx, rep.cy)
+            setState(State.WAIT_DIALOG_1)
+            return
+        }
+    }
+
+    private fun pickSubstitute(all: List<T>, title: T?) {
+        if (title == null) return
+        val scope = dialogScope(title, all)
+        val top = topNames()
+        val cands = scope.filter { isLv(it.text) && it.cy > title.cy }.mapNotNull { lv ->
+            val nm = nameAbove(scope, lv)
+            if (nm == null || top.any { t -> t.equals(nm.text, true) }) null else Pair(nm, lv)
+        }
+        if (cands.isEmpty()) {
+            if (scrollList(scope, true) == null) swipeList(true)
+            return
+        }
+        val (nm, lv) = cands.random()
+        substitute = nm.text
+        owedSleeper = sleeper
+        owedSub = substitute
+        owedTries = 0
+        note("ставлю $substitute")
+        tap(lv.cx, lv.cy)
+        setState(State.WAIT_CLOSE)
+    }
+
+    private fun openBack(all: List<T>) {
+        val nm = all.firstOrNull { it.text.equals(substitute, true) } ?: return
+        val rep = all.firstOrNull { isReplace(it.text) && abs(it.cy - nm.cy) < 45 && it.cx > nm.cx } ?: return
+        tap(rep.cx, rep.cy)
+        setState(State.WAIT_DIALOG_2)
+    }
+
+    private fun pickSleeper(all: List<T>, title: T?) {
+        if (title == null) return
+        if (!title.text.contains(substitute, true)) {
+            note("не то окно, закрываю")
+            performGlobalAction(GLOBAL_ACTION_BACK)
+            setState(State.IDLE)
+            return
+        }
+        val scope = dialogScope(title, all)
+        val hit = scope.firstOrNull { it.cy > title.cy && it.text.equals(sleeper, true) }
+            ?: scope.firstOrNull { it.cy > title.cy && it.text.startsWith("$sleeper,", true) }
+        if (hit != null) {
+            val lvRow = scope.firstOrNull {
+                isLv(it.text) && abs(it.r.left - hit.r.left) < 60 && (it.cy - hit.cy) in 15..140
+            }
+            val target = lvRow ?: hit
+            note("вернул $sleeper")
+            tap(target.cx, target.cy)
+            owedSleeper = ""
+            owedSub = ""
+            setState(State.COOLDOWN)
+            return
+        }
+        scrollTries++
+        if (scrollTries == 1) {
+            val seen = scope.filter { isLv(it.text) }.mapNotNull { nameAbove(scope, it)?.text }
+                .take(8).joinToString(", ")
+            note("в списке: $seen")
+        }
+        if (scrollTries > 70) {
+            note("не нашёл $sleeper в списке")
+            setState(State.IDLE)
+            return
+        }
+        val r = scrollList(scope, scrollForward)
+        if (r == null) {
+            swipeList(scrollForward)
+        } else if (!r) {
+            endHits++
+            if (endHits >= 3) {
+                note("не нашёл $sleeper в списке")
+                setState(State.IDLE)
+                return
+            }
+            scrollForward = !scrollForward
+        }
+    }
+
+    // ---------- diagnostics ----------
+
+    fun diagnose() {
+        val root = rootInActiveWindow
+        val sb = StringBuilder()
+        if (root == null) {
+            sb.append("Служба не видит окно.")
+        } else {
+            val all = collect(root)
+            sb.append("Пакет: ${root.packageName}\n")
+            sb.append("Текстовых элементов: ${all.size}\n")
+            sb.append("«Работает»: ${all.count { it.text.equals("Работает", true) }}, ")
+            sb.append("«Спит»: ${all.count { it.text.equals("Спит", true) }}, ")
+            sb.append("«Заменить»: ${all.count { isReplace(it.text) }}\n")
+            sb.append("--- первые тексты:\n")
+            all.take(30).forEach { sb.append(it.text).append("\n") }
+        }
+        diag = sb.toString()
+        val short = if (root == null) "Окно не видно" else "Тексты на экране: ${collect(root).size}"
+        Toast.makeText(this, short + ". Открой Monni Bot и нажми «Показать результат».", Toast.LENGTH_LONG).show()
+    }
+}
+    
