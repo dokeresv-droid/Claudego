@@ -129,6 +129,7 @@ class MonniService : AccessibilityService() {
     private fun isReplace(s: String) = s.equals("Заменить", true)
 
     private fun tap(x: Int, y: Int) {
+                lastTapAt = SystemClock.uptimeMillis()
         val p = Path().apply { moveTo(x.toFloat(), y.toFloat()) }
         val g = GestureDescription.Builder()
             .addStroke(GestureDescription.StrokeDescription(p, 0, 60))
