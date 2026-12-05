@@ -33,7 +33,7 @@ class MonniService : AccessibilityService() {
         fun note(s: String) {
             val t = SimpleDateFormat("HH:mm:ss", Locale.US).format(Date())
             log.addLast("$t $s")
-            while (log.size > 30) log.pollFirst()
+            while (log.size > 300) log.pollFirst()
         }
     }
 
@@ -52,21 +52,41 @@ class MonniService : AccessibilityService() {
     private var sleeper = ""
     private var substitute = ""
     private var scrollTries = 0
-    private var scrollForward = true
-    private var endHits = 0
 
     // «долг»: топовый, которого нужно вернуть, и запасной, который стоит на его месте
     private var owedSleeper = ""
     private var owedSub = ""
     private var owedTries = 0
-        private var lastTapAt = 0L
+
+    // окно с монетами
+    private var popupAt = 0L
+
+    // возврат на рабочий экран
+    private var lastTapAt = 0L
     private var offSince = 0L
     private var recoverTries = 0
     private var recoverAt = 0L
     private var pausedUntil = 0L
     private var foreignTries = 0
     private var foreignAt = 0L
-    private var popupAt = 0L
+
+    // поиск в списке запасных
+    private val seenNames = LinkedHashSet<String>()
+    private var method = 0
+    private var everMoved = false
+    private var scrAt = 0L
+    private var scrSig = ""
+    private var scrNoChange = 0
+    private var scrForward = true
+    private var scrTurned = false
+
+    private val closeWords = listOf("закрыть", "close", "пропустить", "skip", "skip ad", "x", "✕", "×")
+
+    private val gcb = object : AccessibilityService.GestureResultCallback() {
+        override fun onCancelled(gestureDescription: GestureDescription?) {
+            note("жест отменён системой")
+        }
+    }
 
     private val ticker = object : Runnable {
         override fun run() {
@@ -87,7 +107,7 @@ class MonniService : AccessibilityService() {
         note("служба подключена")
     }
 
-        override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
     override fun onInterrupt() {}
 
     override fun onDestroy() {
@@ -102,8 +122,6 @@ class MonniService : AccessibilityService() {
         state = s
         since = SystemClock.uptimeMillis()
         scrollTries = 0
-        scrollForward = true
-        endHits = 0
     }
 
     private fun topNames(): List<String> {
@@ -127,9 +145,10 @@ class MonniService : AccessibilityService() {
     private fun isBadge(s: String) = BADGE.matches(s)
     private fun isLv(s: String) = LV.containsMatchIn(s)
     private fun isReplace(s: String) = s.equals("Заменить", true)
+    private fun norm(s: String) = s.lowercase().filter { it.isLetterOrDigit() }
 
     private fun tap(x: Int, y: Int) {
-                lastTapAt = SystemClock.uptimeMillis()
+        lastTapAt = SystemClock.uptimeMillis()
         val p = Path().apply { moveTo(x.toFloat(), y.toFloat()) }
         val g = GestureDescription.Builder()
             .addStroke(GestureDescription.StrokeDescription(p, 0, 60))
@@ -155,7 +174,20 @@ class MonniService : AccessibilityService() {
         if (forward) swipe(dm.widthPixels / 2, a, b) else swipe(dm.widthPixels / 2, b, a)
     }
 
-    // null = прокручиваемый список не найден, true/false = результат прокрутки (false = конец списка)
+    private fun gestureSwipe(x: Int, y1: Int, y2: Int, dur: Long, steps: Int): Boolean {
+        val p = Path()
+        p.moveTo(x.toFloat(), y1.toFloat())
+        for (i in 1..steps) {
+            val y = y1 + (y2 - y1) * i / steps
+            p.lineTo(x.toFloat(), y.toFloat())
+        }
+        val g = GestureDescription.Builder()
+            .addStroke(GestureDescription.StrokeDescription(p, 0, dur))
+            .build()
+        return dispatchGesture(g, gcb, null)
+    }
+
+    // null = прокручиваемый список не найден, true/false = результат прокрутки
     private fun scrollList(scope: List<T>, forward: Boolean): Boolean? {
         val action = if (forward) AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
         else AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
@@ -175,7 +207,16 @@ class MonniService : AccessibilityService() {
         return null
     }
 
-    // Ограничивает поиск областью окна «Кто заменит ...», чтобы не цеплять карточки на заднем плане
+    private fun findScrollers(n: AccessibilityNodeInfo?, out: MutableList<AccessibilityNodeInfo>) {
+        if (n == null) return
+        val can = n.isScrollable || n.actionList.any {
+            it.id == AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
+        }
+        if (can) out.add(n)
+        for (i in 0 until n.childCount) findScrollers(n.getChild(i), out)
+    }
+
+    // Ограничивает поиск областью окна «Кто заменит ...»
     private fun dialogScope(title: T, all: List<T>): List<T> {
         var cur: AccessibilityNodeInfo? = title.info.parent
         var best: List<T>? = null
@@ -202,11 +243,10 @@ class MonniService : AccessibilityService() {
             abs(it.cy - rep.cy) < 45 && it.cx < rep.cx &&
                 !isBadge(it.text) && !isReplace(it.text)
         }.minByOrNull { it.r.left }
-            // ---------- main loop ----------
+
+    // ---------- main loop ----------
 
     private fun step() {
-        val root = rootInActiveWindow ?: return
-                    private fun step() {
         val root = rootInActiveWindow ?: return
         val pkg = root.packageName?.toString() ?: return
         if (pkg == packageName) return
@@ -217,10 +257,8 @@ class MonniService : AccessibilityService() {
         foreignTries = 0
         val now = SystemClock.uptimeMillis()
         val all = collect(root)
-        val now = SystemClock.uptimeMillis()
-        val all = collect(root)
         val title = all.firstOrNull { it.text.startsWith("Кто заменит") }
-                val keep = all.firstOrNull { it.text.startsWith("Копить дальше", true) }
+        val keep = all.firstOrNull { it.text.startsWith("Копить дальше", true) }
         if (keep != null) {
             if (now - popupAt > 1500) {
                 popupAt = now
@@ -231,7 +269,7 @@ class MonniService : AccessibilityService() {
         }
         if (state != State.IDLE) {
             val waitingDialog = state == State.WAIT_DIALOG_1 || state == State.WAIT_DIALOG_2
-                        val limit = if ((waitingDialog && title == null) || state == State.WAIT_CARD) 10000L else 60000L
+            val limit = if ((waitingDialog && title == null) || state == State.WAIT_CARD) 10000L else 60000L
             if (now - since > limit) {
                 note("тайм-аут ($state), сброс")
                 setState(State.IDLE)
@@ -255,7 +293,7 @@ class MonniService : AccessibilityService() {
             return
         }
         val reps = all.filter { isReplace(it.text) }
-                if (reps.isEmpty()) {
+        if (reps.isEmpty()) {
             recover(all)
             return
         }
@@ -281,12 +319,10 @@ class MonniService : AccessibilityService() {
                 tap(rep.cx, rep.cy)
                 setState(State.WAIT_DIALOG_2)
                 return
-            } else if (reps.isNotEmpty()) {
+            } else {
                 note("не вижу $owedSub, отменяю возврат")
                 owedSleeper = ""
                 owedSub = ""
-            } else {
-                return
             }
         }
 
@@ -332,73 +368,6 @@ class MonniService : AccessibilityService() {
         setState(State.WAIT_DIALOG_2)
     }
 
-    private fun pickSleeperX(all: List<T>, title: T?) {
-        if (title == null) return
-        if (!title.text.contains(substitute, true)) {
-            note("не то окно, закрываю")
-            performGlobalAction(GLOBAL_ACTION_BACK)
-            setState(State.IDLE)
-            return
-        }
-        val scope = dialogScope(title, all)
-        val hit = scope.firstOrNull { it.cy > title.cy && it.text.equals(sleeper, true) }
-            ?: scope.firstOrNull { it.cy > title.cy && it.text.startsWith("$sleeper,", true) }
-        if (hit != null) {
-            val lvRow = scope.firstOrNull {
-                isLv(it.text) && abs(it.r.left - hit.r.left) < 60 && (it.cy - hit.cy) in 15..140
-            }
-            val target = lvRow ?: hit
-            note("вернул $sleeper")
-            tap(target.cx, target.cy)
-            owedSleeper = ""
-            owedSub = ""
-            setState(State.COOLDOWN)
-            return
-        }
-        scrollTries++
-        if (scrollTries == 1) {
-            val seen = scope.filter { isLv(it.text) }.mapNotNull { nameAbove(scope, it)?.text }
-                .take(8).joinToString(", ")
-            note("в списке: $seen")
-        }
-        if (scrollTries > 70) {
-            note("не нашёл $sleeper в списке")
-            setState(State.IDLE)
-            return
-        }
-        val r = scrollList(scope, scrollForward)
-        if (r == null) {
-            swipeList(scrollForward)
-        } else if (!r) {
-            endHits++
-            if (endHits >= 3) {
-                note("не нашёл $sleeper в списке")
-                setState(State.IDLE)
-                return
-            }
-            scrollForward = !scrollForward
-        }
-    }
-         private fun norm(s: String) = s.lowercase().filter { it.isLetterOrDigit() }
-
-    private fun swipeSlow(x: Int, y1: Int, y2: Int) {
-        val p = Path().apply {
-            moveTo(x.toFloat(), y1.toFloat())
-            lineTo(x.toFloat(), y2.toFloat())
-        }
-        val g = GestureDescription.Builder()
-            .addStroke(GestureDescription.StrokeDescription(p, 0, 600))
-            .build()
-        dispatchGesture(g, null, null)
-    }
-
-    private val seenNames = LinkedHashSet<String>()
-    private var lastSwipeAt = 0L
-    private var lastSig = ""
-    private var stagnant = 0
-    private var turned = false
-    private var dirFwd = true
-
     private fun failReturn() {
         val first = sleeper.substringBefore(' ')
         note(
@@ -407,233 +376,6 @@ class MonniService : AccessibilityService() {
         )
         setState(State.IDLE)
     }
-
-    private fun pickSleeperY(all: List<T>, title: T?) {
-        if (title == null) return
-        if (!title.text.contains(substitute, true)) {
-            note("не то окно, закрываю")
-            performGlobalAction(GLOBAL_ACTION_BACK)
-            setState(State.IDLE)
-            return
-        }
-        val scope = dialogScope(title, all)
-        if (scrollTries == 0) {
-            seenNames.clear()
-            lastSwipeAt = 0L
-            lastSig = ""
-            stagnant = 0
-            turned = false
-            dirFwd = true
-        }
-        val rows = scope.filter { isLv(it.text) && it.cy > title.cy }.sortedBy { it.cy }
-        val names = rows.mapNotNull { nameAbove(scope, it)?.text }
-        seenNames.addAll(names)
-        val want = norm(sleeper)
-        val hit = scope.firstOrNull {
-            it.cy > title.cy &&
-                (norm(it.text) == want || (it.text.contains(",") && norm(it.text).startsWith(want)))
-        }
-        val now = SystemClock.uptimeMillis()
-        if (now - lastSwipeAt < 900) return
-        if (hit != null) {
-            val lvRow = scope.firstOrNull {
-                isLv(it.text) && abs(it.r.left - hit.r.left) < 60 && (it.cy - hit.cy) in 15..140
-            }
-            val target = lvRow ?: hit
-            note("вернул $sleeper")
-            tap(target.cx, target.cy)
-            owedSleeper = ""
-            owedSub = ""
-            setState(State.COOLDOWN)
-            return
-        }
-        if (scrollTries == 0) {
-            note("в списке: " + names.take(6).joinToString(", "))
-        }
-        val sig = names.joinToString("|")
-        if (scrollTries > 0) {
-            if (sig == lastSig) stagnant++ else stagnant = 0
-        }
-        lastSig = sig
-        if (stagnant >= 2) {
-            if (!turned) {
-                turned = true
-                dirFwd = false
-                stagnant = 0
-            } else {
-                failReturn()
-                return
-            }
-        }
-        if (scrollTries > 60) {
-            failReturn()
-            return
-        }
-        val yTop = rows.firstOrNull()?.cy ?: (title.cy + 400)
-        val yBot = rows.lastOrNull()?.cy ?: (title.cy + 1000)
-        val dist = ((yBot - yTop) * 0.8).toInt().coerceAtLeast(200)
-        val mid = (yTop + yBot) / 2
-        val x = resources.displayMetrics.widthPixels / 2
-        if (dirFwd) swipeSlow(x, mid + dist / 2, mid - dist / 2)
-        else swipeSlow(x, mid - dist / 2, mid + dist / 2)
-        lastSwipeAt = now
-        scrollTries++
-    }
-        private var method = 0
-    private var everMoved = false
-    private var methodLogged = false
-
-    private val gcb = object : AccessibilityService.GestureResultCallback() {
-        override fun onCancelled(gestureDescription: GestureDescription?) {
-            note("жест отменён системой")
-        }
-    }
-
-    private fun gestureSwipe(x: Int, y1: Int, y2: Int, dur: Long, steps: Int): Boolean {
-        val p = Path()
-        p.moveTo(x.toFloat(), y1.toFloat())
-        for (i in 1..steps) {
-            val y = y1 + (y2 - y1) * i / steps
-            p.lineTo(x.toFloat(), y.toFloat())
-        }
-        val g = GestureDescription.Builder()
-            .addStroke(GestureDescription.StrokeDescription(p, 0, dur))
-            .build()
-        return dispatchGesture(g, gcb, null)
-    }
-
-    private fun findScrollers(n: AccessibilityNodeInfo?, out: MutableList<AccessibilityNodeInfo>) {
-        if (n == null) return
-        val can = n.isScrollable || n.actionList.any {
-            it.id == AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
-        }
-        if (can) out.add(n)
-        for (i in 0 until n.childCount) findScrollers(n.getChild(i), out)
-    }
-
-    private fun doScroll(m: Int, rows: List<T>, title: T): Boolean {
-        val dm = resources.displayMetrics
-        val yTop = rows.firstOrNull()?.cy ?: (title.cy + 400)
-        val yBot = rows.lastOrNull()?.cy ?: (title.cy + 1000)
-        val x = dm.widthPixels / 2
-        if (m == 0) {
-            val list = mutableListOf<AccessibilityNodeInfo>()
-            findScrollers(rootInActiveWindow, list)
-            val p = rows.firstOrNull() ?: return false
-            var best: AccessibilityNodeInfo? = null
-            var bestArea = Long.MAX_VALUE
-            for (s in list) {
-                val r = Rect()
-                s.getBoundsInScreen(r)
-                if (r.contains(p.cx, p.cy)) {
-                    val a = r.width().toLong() * r.height().toLong()
-                    if (a < bestArea) {
-                        bestArea = a
-                        best = s
-                    }
-                }
-            }
-            if (best == null) {
-                if (!methodLogged) {
-                    note("системной прокрутки нет")
-                    methodLogged = true
-                }
-                return false
-            }
-            val ok = best.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD)
-            if (!methodLogged) {
-                note("системная прокрутка: $ok")
-                methodLogged = true
-            }
-            return ok
-        }
-        return when (m) {
-            1 -> gestureSwipe(x, yBot, yTop, 600, 1)
-            2 -> gestureSwipe(x, yBot, yTop, 200, 1)
-            else -> gestureSwipe((dm.widthPixels * 0.8).toInt(), yBot + 40, yTop - 40, 900, 8)
-        }
-    }
-
-    private fun pickSleeperZq(all: List<T>, title: T?) {
-        if (title == null) return
-        if (!title.text.contains(substitute, true)) {
-            note("не то окно, закрываю")
-            performGlobalAction(GLOBAL_ACTION_BACK)
-            setState(State.IDLE)
-            return
-        }
-        val scope = dialogScope(title, all)
-        if (scrollTries == 0) {
-            seenNames.clear()
-            lastSwipeAt = 0L
-            lastSig = ""
-            stagnant = 0
-            method = 0
-            everMoved = false
-            methodLogged = false
-        }
-        val rows = scope.filter { isLv(it.text) && it.cy > title.cy }.sortedBy { it.cy }
-        val names = rows.mapNotNull { nameAbove(scope, it)?.text }
-        seenNames.addAll(names)
-        val want = norm(sleeper)
-        val hit = scope.firstOrNull {
-            it.cy > title.cy &&
-                (norm(it.text) == want || (it.text.contains(",") && norm(it.text).startsWith(want)))
-        }
-        val now = SystemClock.uptimeMillis()
-        if (now - lastSwipeAt < 800) return
-        if (hit != null) {
-            val lvRow = scope.firstOrNull {
-                isLv(it.text) && abs(it.r.left - hit.r.left) < 60 && (it.cy - hit.cy) in 15..140
-            }
-            val target = lvRow ?: hit
-            note("вернул $sleeper")
-            tap(target.cx, target.cy)
-            owedSleeper = ""
-            owedSub = ""
-            setState(State.COOLDOWN)
-            return
-        }
-        if (scrollTries == 0) {
-            note("в списке: " + names.take(6).joinToString(", "))
-        }
-        val sig = names.joinToString("|")
-        if (scrollTries > 0) {
-            if (sig == lastSig) {
-                stagnant++
-            } else {
-                stagnant = 0
-                everMoved = true
-            }
-        }
-        lastSig = sig
-        if (stagnant >= 2) {
-            if (everMoved) {
-                failReturn()
-                return
-            }
-            note("способ $method не двигает список")
-            method++
-            stagnant = 0
-            methodLogged = false
-            if (method > 3) {
-                failReturn()
-                return
-            }
-        }
-        if (scrollTries > 90) {
-            failReturn()
-            return
-        }
-        doScroll(method, rows, title)
-        lastSwipeAt = now
-        scrollTries++
-    }
-        private var scrAt = 0L
-    private var scrSig = ""
-    private var scrNoChange = 0
-    private var scrForward = true
-    private var scrTurned = false
 
     private fun doScroll2(m: Int, forward: Boolean, rows: List<T>, title: T): Boolean {
         val dm = resources.displayMetrics
@@ -657,10 +399,10 @@ class MonniService : AccessibilityService() {
                     }
                 }
             }
-            if (best == null) return false
+            val b = best ?: return false
             val act = if (forward) AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
             else AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
-            return best.performAction(act)
+            return b.performAction(act)
         }
         val from = if (forward) yBot else yTop
         val to = if (forward) yTop else yBot
@@ -760,7 +502,8 @@ class MonniService : AccessibilityService() {
         }
         failReturn()
     }
-       private val closeWords = listOf("закрыть", "close", "пропустить", "skip", "skip ad", "x", "✕", "×")
+
+    // ---------- возврат на рабочий экран ----------
 
     private fun recover(all: List<T>) {
         val now = SystemClock.uptimeMillis()
@@ -829,7 +572,8 @@ class MonniService : AccessibilityService() {
             note("не смог открыть игру: ${e.javaClass.simpleName}")
         }
     }
-        // ---------- diagnostics ----------
+
+    // ---------- diagnostics ----------
 
     fun diagnose() {
         val root = rootInActiveWindow
@@ -851,4 +595,3 @@ class MonniService : AccessibilityService() {
         Toast.makeText(this, short + ". Открой Monni Bot и нажми «Показать результат».", Toast.LENGTH_LONG).show()
     }
 }
-    
