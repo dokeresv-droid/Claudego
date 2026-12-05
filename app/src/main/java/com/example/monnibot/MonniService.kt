@@ -231,7 +231,7 @@ class MonniService : AccessibilityService() {
         }
         if (state != State.IDLE) {
             val waitingDialog = state == State.WAIT_DIALOG_1 || state == State.WAIT_DIALOG_2
-            val limit = if (waitingDialog && title == null) 8000L else 60000L
+                        val limit = if ((waitingDialog && title == null) || state == State.WAIT_CARD) 10000L else 60000L
             if (now - since > limit) {
                 note("тайм-аут ($state), сброс")
                 setState(State.IDLE)
