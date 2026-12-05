@@ -59,6 +59,13 @@ class MonniService : AccessibilityService() {
     private var owedSleeper = ""
     private var owedSub = ""
     private var owedTries = 0
+        private var lastTapAt = 0L
+    private var offSince = 0L
+    private var recoverTries = 0
+    private var recoverAt = 0L
+    private var pausedUntil = 0L
+    private var foreignTries = 0
+    private var foreignAt = 0L
     private var popupAt = 0L
 
     private val ticker = object : Runnable {
