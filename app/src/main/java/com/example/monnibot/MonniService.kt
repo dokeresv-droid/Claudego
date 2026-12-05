@@ -252,7 +252,7 @@ class MonniService : AccessibilityService() {
         val pkg = root.packageName?.toString() ?: return
         if (pkg == packageName) return
         if (pkg != "io.playout") {
-            leaveForeign(pkg)
+            leaveForeign(root, pkg)
             return
         }
         foreignTries = 0
@@ -542,21 +542,47 @@ class MonniService : AccessibilityService() {
         }
     }
 
-    private fun leaveForeign(pkg: String) {
+    private fun isLauncherPkg(p: String) =
+        p.contains("launcher", true) || p == "com.miui.home" || p.endsWith(".home")
+
+    private fun leaveForeign(root: AccessibilityNodeInfo, pkg: String) {
         if (pkg == "com.android.systemui") return
         val now = SystemClock.uptimeMillis()
         if (foreignSince == 0L) foreignSince = now
-        // 10 секунд даём, чтобы закончился переход или реклама
-        if (now - foreignSince < 10000) return
-        if (now - foreignAt < 4000) return
+        // 8 секунд даём, чтобы закончился переход или реклама
+        if (now - foreignSince < 8000) return
+        if (now - foreignAt < 3500) return
         foreignAt = now
         foreignTries++
-        if (foreignTries % 3 == 1) {
+        val launcher = isLauncherPkg(pkg)
+        // «Назад» только в чужом приложении и не больше двух раз; на рабочем столе он бесполезен
+        if (!launcher && foreignTries <= 2) {
             note("вне игры ($pkg), жму «Назад»")
             performGlobalAction(GLOBAL_ACTION_BACK)
-        } else {
+            return
+        }
+        if (foreignTries % 2 == 1) {
             note("открываю игру")
             openGame()
+            return
+        }
+        val icon = collect(root).firstOrNull { it.text.equals("Playout", true) }
+        if (icon != null) {
+            note("жму значок Playout")
+            tap(icon.cx, icon.cy)
+        } else if (launcher) {
+            note("открываю список приложений")
+            val dm = resources.displayMetrics
+            gestureSwipe(
+                dm.widthPixels / 2,
+                (dm.heightPixels * 0.85).toInt(),
+                (dm.heightPixels * 0.3).toInt(),
+                300,
+                1
+            )
+        } else {
+            note("не вижу значок Playout, жму «Назад»")
+            performGlobalAction(GLOBAL_ACTION_BACK)
         }
     }
 
