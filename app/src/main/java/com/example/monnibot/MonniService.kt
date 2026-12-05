@@ -255,6 +255,12 @@ class MonniService : AccessibilityService() {
             return
         }
         val reps = all.filter { isReplace(it.text) }
+                if (reps.isEmpty()) {
+            recover(all)
+            return
+        }
+        offSince = 0L
+        recoverTries = 0
 
         // сначала доделываем незавершённый возврат топового
         if (owedSleeper.isNotEmpty()) {
