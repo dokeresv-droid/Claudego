@@ -69,6 +69,7 @@ class MonniService : AccessibilityService() {
     private var pausedUntil = 0L
     private var foreignTries = 0
     private var foreignAt = 0L
+    private var foreignSince = 0L
 
     // поиск в списке запасных
     private val seenNames = LinkedHashSet<String>()
@@ -255,6 +256,7 @@ class MonniService : AccessibilityService() {
             return
         }
         foreignTries = 0
+        foreignSince = 0L
         val now = SystemClock.uptimeMillis()
         val all = collect(root)
         val title = all.firstOrNull { it.text.startsWith("Кто заменит") }
@@ -543,15 +545,14 @@ class MonniService : AccessibilityService() {
     private fun leaveForeign(pkg: String) {
         if (pkg == "com.android.systemui") return
         val now = SystemClock.uptimeMillis()
-        if (now - lastTapAt > 30000) {
-            foreignTries = 0
-            return
-        }
-        if (foreignTries >= 3 || now - foreignAt < 2500) return
+        if (foreignSince == 0L) foreignSince = now
+        // 10 секунд даём, чтобы закончился переход или реклама
+        if (now - foreignSince < 10000) return
+        if (now - foreignAt < 4000) return
         foreignAt = now
         foreignTries++
-        if (foreignTries == 1) {
-            note("вышел из игры ($pkg), жму «Назад»")
+        if (foreignTries % 3 == 1) {
+            note("вне игры ($pkg), жму «Назад»")
             performGlobalAction(GLOBAL_ACTION_BACK)
         } else {
             note("открываю игру")
