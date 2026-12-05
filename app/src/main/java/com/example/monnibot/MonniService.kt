@@ -206,7 +206,17 @@ class MonniService : AccessibilityService() {
 
     private fun step() {
         val root = rootInActiveWindow ?: return
-                if (root.packageName?.toString() != "io.playout") return
+                    private fun step() {
+        val root = rootInActiveWindow ?: return
+        val pkg = root.packageName?.toString() ?: return
+        if (pkg == packageName) return
+        if (pkg != "io.playout") {
+            leaveForeign(pkg)
+            return
+        }
+        foreignTries = 0
+        val now = SystemClock.uptimeMillis()
+        val all = collect(root)
         val now = SystemClock.uptimeMillis()
         val all = collect(root)
         val title = all.firstOrNull { it.text.startsWith("Кто заменит") }
