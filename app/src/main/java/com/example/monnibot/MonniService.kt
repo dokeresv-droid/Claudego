@@ -760,7 +760,76 @@ class MonniService : AccessibilityService() {
         }
         failReturn()
     }
-    // ---------- diagnostics ----------
+       private val closeWords = listOf("закрыть", "close", "пропустить", "skip", "skip ad", "x", "✕", "×")
+
+    private fun recover(all: List<T>) {
+        val now = SystemClock.uptimeMillis()
+        if (now < pausedUntil) return
+        if (offSince == 0L) {
+            offSince = now
+            return
+        }
+        if (now - offSince < 2500) return
+        if (now - recoverAt < 1800) return
+        recoverAt = now
+        recoverTries++
+        if (recoverTries > 12) {
+            note("не могу вернуться на «Пассив», пауза 60 сек")
+            pausedUntil = now + 60000
+            recoverTries = 0
+            offSince = 0L
+            return
+        }
+        val close = all.firstOrNull { c -> closeWords.any { c.text.trim().equals(it, true) } }
+        if (close != null) {
+            note("жму «${close.text}»")
+            tap(close.cx, close.cy)
+            return
+        }
+        val minY = resources.displayMetrics.heightPixels * 0.8
+        val tab = all.firstOrNull { it.text.equals("Пассив", true) && it.cy > minY }
+        if (recoverTries % 2 == 1 && tab != null) {
+            note("не тот экран, жму вкладку «Пассив»")
+            tap(tab.cx, tab.cy)
+        } else {
+            note("не тот экран, жму «Назад»")
+            performGlobalAction(GLOBAL_ACTION_BACK)
+        }
+    }
+
+    private fun leaveForeign(pkg: String) {
+        if (pkg == "com.android.systemui") return
+        val now = SystemClock.uptimeMillis()
+        if (now - lastTapAt > 30000) {
+            foreignTries = 0
+            return
+        }
+        if (foreignTries >= 3 || now - foreignAt < 2500) return
+        foreignAt = now
+        foreignTries++
+        if (foreignTries == 1) {
+            note("вышел из игры ($pkg), жму «Назад»")
+            performGlobalAction(GLOBAL_ACTION_BACK)
+        } else {
+            note("открываю игру")
+            openGame()
+        }
+    }
+
+    private fun openGame() {
+        val i = packageManager.getLaunchIntentForPackage("io.playout")
+        if (i == null) {
+            note("не вижу игру io.playout")
+            return
+        }
+        i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        try {
+            startActivity(i)
+        } catch (e: Exception) {
+            note("не смог открыть игру: ${e.javaClass.simpleName}")
+        }
+    }
+        // ---------- diagnostics ----------
 
     fun diagnose() {
         val root = rootInActiveWindow
