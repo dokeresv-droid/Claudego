@@ -26,8 +26,8 @@ class MonniService : AccessibilityService() {
         @Volatile var appCtx: android.content.Context? = null
         val log = ConcurrentLinkedDeque<String>()
         const val PREFS = "monni"
-        const val KEY_TOP = "top2"
-        val DEFAULT_TOP = listOf("Penguin Polar", "Goat Gia", "Pony Poppet", "Monkey Maru", "Moose Marigold")
+        const val KEY_TOP = "top3"
+        val DEFAULT_TOP = listOf("Penguin Polar", "Goat Gia", "Yarnling Yvette", "Monkey Maru", "Moose Marigold")
         @Volatile var captureTop = false
         private val BADGE = Regex("^[CcСс]\\d+$")
         private val LV = Regex("^Lv\\s*\\d+")
@@ -399,22 +399,43 @@ class MonniService : AccessibilityService() {
         val top = topNames()
         for (s in all.filter { it.text.equals("Спит", true) }) {
             val rep = reps.filter { it.cy < s.cy && (s.cy - it.cy) < 250 }.maxByOrNull { it.cy }
-            if (rep == null) {
-                skipNote("«Спит» есть, а кнопки «Заменить» рядом не вижу")
+            val nmText: String
+            val tapX: Int
+            val tapY: Int
+            if (rep != null) {
+                val nm = nameOfRow(all, rep)
+                if (nm == null) {
+                    skipNote("«Спит» есть, но имя в строке не прочитал")
+                    continue
+                }
+                nmText = nm.text
+                tapX = rep.cx
+                tapY = rep.cy - 12
+            } else {
+                // запасной путь: система не отдаёт «Заменить», ищем по имени и значку C1/C2
+                val nm = all.filter { NAME.matches(it.text) && it.cy < s.cy && (s.cy - it.cy) < 250 }
+                    .maxByOrNull { it.cy }
+                val badge = if (nm == null) null else
+                    all.firstOrNull { abs(it.cy - nm.cy) < 45 && isBadge(it.text) }
+                if (nm == null || badge == null) {
+                    skipNote(
+                        "«Спит» y=${s.cy}, «Заменить» y=${reps.map { it.cy }}, " +
+                            "имена y=${all.filter { NAME.matches(it.text) }.map { it.cy }}"
+                    )
+                    continue
+                }
+                skipNote("«Заменить» не отдаётся системой, жму по значку у ${nm.text}")
+                nmText = nm.text
+                tapX = badge.r.right + 110
+                tapY = nm.cy - 12
+            }
+            if (top.none { it.equals(nmText, true) }) {
+                skipNote("спит $nmText, его нет в списке топа")
                 continue
             }
-            val nm = nameOfRow(all, rep)
-            if (nm == null) {
-                skipNote("«Спит» есть, но имя в строке не прочитал")
-                continue
-            }
-            if (top.none { it.equals(nm.text, true) }) {
-                skipNote("спит ${nm.text}, его нет в списке топа")
-                continue
-            }
-            sleeper = nm.text
+            sleeper = nmText
             note("уснул $sleeper, меняю")
-            tap(rep.cx, rep.cy)
+            tap(tapX, tapY)
             setState(State.WAIT_DIALOG_1)
             return
         }
