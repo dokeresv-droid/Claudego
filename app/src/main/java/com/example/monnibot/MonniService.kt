@@ -23,17 +23,24 @@ class MonniService : AccessibilityService() {
         @Volatile var instance: MonniService? = null
         @Volatile var running = false
         @Volatile var diag = ""
+        @Volatile var appCtx: android.content.Context? = null
         val log = ConcurrentLinkedDeque<String>()
         const val PREFS = "monni"
-        const val KEY_TOP = "top"
-        val DEFAULT_TOP = listOf("Mole Mika", "Gnome Greta", "Penguin Polar", "Goat Gia", "Snail Sunny")
+        const val KEY_TOP = "top2"
+        val DEFAULT_TOP = listOf("Penguin Polar", "Goat Gia", "Pony Poppet", "Monkey Maru", "Moose Marigold")
+        @Volatile var captureTop = false
         private val BADGE = Regex("^[CcСс]\\d+$")
         private val LV = Regex("^Lv\\s*\\d+")
 
         fun note(s: String) {
             val t = SimpleDateFormat("HH:mm:ss", Locale.US).format(Date())
             log.addLast("$t $s")
-            while (log.size > 300) log.pollFirst()
+            while (log.size > 3000) log.pollFirst()
+            try {
+                appCtx?.getSharedPreferences(PREFS, 0)?.edit()
+                    ?.putString("log", log.joinToString("\n"))?.apply()
+            } catch (e: Exception) {
+            }
         }
     }
 
@@ -61,6 +68,13 @@ class MonniService : AccessibilityService() {
     // окно с монетами
     private var popupAt = 0L
 
+    // сезоны монни и вкладки «Сезон 1/2» в окне замены
+    private val seasonOf = HashMap<String, Int>()
+    private var tabInit = false
+    private var tabAt = 0L
+    private var triedMask = 0
+    private var lastCaptureNote = 0L
+
     // возврат на рабочий экран
     private var lastTapAt = 0L
     private var offSince = 0L
@@ -70,6 +84,9 @@ class MonniService : AccessibilityService() {
     private var foreignTries = 0
     private var foreignAt = 0L
     private var foreignSince = 0L
+    private var healAt = 0L
+    private var lastBackAt = 0L
+    private var healFails = 0
 
     // поиск в списке запасных
     private val seenNames = LinkedHashSet<String>()
@@ -81,7 +98,10 @@ class MonniService : AccessibilityService() {
     private var scrForward = true
     private var scrTurned = false
 
-    private val closeWords = listOf("закрыть", "close", "пропустить", "skip", "skip ad", "x", "✕", "×")
+    private val closeWords = listOf(
+        "закрыть", "close", "пропустить", "skip", "skip ad", "close ad",
+        "пропустить рекламу", "закрыть рекламу", "x", "х", "✕", "✖", "×"
+    )
 
     private val gcb = object : AccessibilityService.GestureResultCallback() {
         override fun onCancelled(gestureDescription: GestureDescription?) {
@@ -96,13 +116,18 @@ class MonniService : AccessibilityService() {
             } catch (e: Exception) {
                 note("ошибка: ${e.javaClass.simpleName}")
             }
-            handler.postDelayed(this, if (state == State.IDLE) 700L else 250L)
+            handler.postDelayed(this, if (state == State.IDLE) 400L else 150L)
         }
     }
 
     override fun onServiceConnected() {
         super.onServiceConnected()
         instance = this
+        appCtx = applicationContext
+        if (log.isEmpty()) {
+            val saved = getSharedPreferences(PREFS, MODE_PRIVATE).getString("log", null)
+            saved?.lines()?.filter { it.isNotEmpty() }?.forEach { log.addLast(it) }
+        }
         handler.removeCallbacks(ticker)
         handler.post(ticker)
         note("служба подключена")
@@ -123,6 +148,8 @@ class MonniService : AccessibilityService() {
         state = s
         since = SystemClock.uptimeMillis()
         scrollTries = 0
+        tabInit = false
+        triedMask = 0
     }
 
     private fun topNames(): List<String> {
@@ -284,7 +311,7 @@ class MonniService : AccessibilityService() {
             State.WAIT_CLOSE -> if (title == null) setState(State.WAIT_CARD)
             State.WAIT_CARD -> openBack(all)
             State.WAIT_DIALOG_2 -> pickSleeper(all, title)
-            State.COOLDOWN -> if (now - since > 1200) setState(State.IDLE)
+            State.COOLDOWN -> if (now - since > 500) setState(State.IDLE)
         }
     }
 
@@ -301,6 +328,28 @@ class MonniService : AccessibilityService() {
         }
         offSince = 0L
         recoverTries = 0
+        learnSeasons(all, reps)
+        if (captureTop) {
+            val rows = reps.mapNotNull { r -> nameOfRow(all, r)?.let { Pair(r.cy, it.text) } }
+                .sortedBy { it.first }
+                .distinctBy { it.second.lowercase() }
+            if (rows.size >= 5) {
+                val names5 = rows.take(5).map { it.second }
+                getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                    .putString(KEY_TOP, names5.joinToString("\n")).apply()
+                captureTop = false
+                owedSleeper = ""
+                owedSub = ""
+                note("топ запомнен: " + names5.joinToString(", "))
+            } else {
+                val t = SystemClock.uptimeMillis()
+                if (t - lastCaptureNote > 10000) {
+                    lastCaptureNote = t
+                    note("вижу карточек: ${rows.size}, нужно 5; открой «Пассив» так, чтобы были видны все пять")
+                }
+                return
+            }
+        }
 
         // сначала доделываем незавершённый возврат топового
         if (owedSleeper.isNotEmpty()) {
@@ -339,6 +388,34 @@ class MonniService : AccessibilityService() {
             setState(State.WAIT_DIALOG_1)
             return
         }
+        healMissing(all, reps, top)
+    }
+
+    // Если в слотах стоит чужой, а одного топового нет, возвращаем его
+    private fun healMissing(all: List<T>, reps: List<T>, top: List<String>) {
+        val now = SystemClock.uptimeMillis()
+        val rows = reps.mapNotNull { r -> nameOfRow(all, r)?.let { Pair(r, it.text) } }
+            .distinctBy { it.second.lowercase() }
+        val intruders = rows.filter { p -> top.none { it.equals(p.second, true) } }
+        if (intruders.isEmpty()) {
+            healFails = 0
+            return
+        }
+        val seenTop = top.filter { t -> rows.any { it.second.equals(t, true) } }
+        if (intruders.size != 1 || seenTop.size != top.size - 1) return
+        if (now - healAt < 60000 || healFails >= 3) return
+        val missing = top.firstOrNull { t -> rows.none { it.second.equals(t, true) } } ?: return
+        val intruder = intruders[0]
+        healAt = now
+        healFails++
+        sleeper = missing
+        substitute = intruder.second
+        owedSleeper = missing
+        owedSub = intruder.second
+        owedTries = 0
+        note("в слотах чужой ${intruder.second}, возвращаю $missing")
+        tap(intruder.first.cx, intruder.first.cy)
+        setState(State.WAIT_DIALOG_2)
     }
 
     private fun pickSubstitute(all: List<T>, title: T?) {
@@ -415,6 +492,36 @@ class MonniService : AccessibilityService() {
         }
     }
 
+    private fun learnSeasons(all: List<T>, reps: List<T>) {
+        for (r in reps) {
+            val nm = nameOfRow(all, r) ?: continue
+            val b = all.firstOrNull { abs(it.cy - r.cy) < 45 && isBadge(it.text) } ?: continue
+            val d = b.text.last().digitToIntOrNull() ?: continue
+            seasonOf[norm(nm.text)] = d
+        }
+    }
+
+    private fun tapSeasonTab(all: List<T>, title: T, n: Int): Boolean {
+        val tab = all.firstOrNull { it.text.equals("Сезон $n", true) && it.cy > title.cy } ?: return false
+        tap(tab.cx, tab.cy)
+        triedMask = triedMask or (1 shl n)
+        tabAt = SystemClock.uptimeMillis()
+        return true
+    }
+
+    private fun switchSeason(all: List<T>, title: T): Boolean {
+        for (n in 1..2) {
+            if ((triedMask and (1 shl n)) == 0) {
+                if (tapSeasonTab(all, title, n)) {
+                    note("не нашёл $sleeper, открываю «Сезон $n»")
+                    scrollTries = 0
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
     private fun pickSleeper(all: List<T>, title: T?) {
         if (title == null) return
         if (!title.text.contains(substitute, true)) {
@@ -425,6 +532,22 @@ class MonniService : AccessibilityService() {
         }
         val scope = dialogScope(title, all)
         val now = SystemClock.uptimeMillis()
+        if (!tabInit) {
+            val s = seasonOf[norm(sleeper)] ?: 0
+            if (s in 1..2) {
+                val tab = all.firstOrNull { it.text.equals("Сезон $s", true) && it.cy > title.cy }
+                if (tab != null && !tab.info.isSelected) {
+                    if (now - since < 600) return
+                    tabInit = true
+                    triedMask = 0
+                    tapSeasonTab(all, title, s)
+                    return
+                }
+                if (tab != null) triedMask = 1 shl s
+            }
+            tabInit = true
+        }
+        if (now - tabAt < 900) return
         if (scrollTries == 0) {
             seenNames.clear()
             method = 0
@@ -445,7 +568,7 @@ class MonniService : AccessibilityService() {
                 (norm(it.text) == want || (it.text.contains(",") && norm(it.text).startsWith(want)))
         }
         if (hit != null) {
-            if (scrAt != 0L && now - scrAt < 700) return
+            if (scrAt != 0L && now - scrAt < 450) return
             val lvRow = scope.firstOrNull {
                 isLv(it.text) && abs(it.r.left - hit.r.left) < 60 && (it.cy - hit.cy) in 15..140
             }
@@ -474,7 +597,7 @@ class MonniService : AccessibilityService() {
             if (!everMoved) note("список поехал, способ $method")
             everMoved = true
             scrNoChange = 0
-            if (now - scrAt < 500) return
+            if (now - scrAt < 400) return
             issue()
             return
         }
@@ -489,7 +612,7 @@ class MonniService : AccessibilityService() {
             note("способ $method не двигает список")
             method++
             if (method > 3) {
-                failReturn()
+                if (!switchSeason(all, title)) failReturn()
                 return
             }
             issue()
@@ -502,7 +625,7 @@ class MonniService : AccessibilityService() {
             issue()
             return
         }
-        failReturn()
+        if (!switchSeason(all, title)) failReturn()
     }
 
     // ---------- возврат на рабочий экран ----------
@@ -518,9 +641,18 @@ class MonniService : AccessibilityService() {
         if (now - recoverAt < 1800) return
         recoverAt = now
         recoverTries++
-        if (recoverTries > 12) {
-            note("не могу вернуться на «Пассив», пауза 60 сек")
-            pausedUntil = now + 60000
+        if (recoverTries == 1) {
+            note(
+                "нет кнопок «Заменить»; на экране: " +
+                    all.map { it.text.take(28) }.distinct().take(16).joinToString(" | ")
+            )
+        }
+        if (recoverTries == 1 || recoverTries == 5) {
+            note("кнопки без подписи: " + describeNodes(unlabeled()))
+        }
+        if (recoverTries > 8) {
+            note("не могу вернуться на «Пассив», пауза 3 мин")
+            pausedUntil = now + 180000
             recoverTries = 0
             offSince = 0L
             return
@@ -531,15 +663,84 @@ class MonniService : AccessibilityService() {
             tap(close.cx, close.cy)
             return
         }
-        val minY = resources.displayMetrics.heightPixels * 0.8
-        val tab = all.firstOrNull { it.text.equals("Пассив", true) && it.cy > minY }
-        if (recoverTries % 2 == 1 && tab != null) {
-            note("не тот экран, жму вкладку «Пассив»")
+        val dm = resources.displayMetrics
+        val tab = all.firstOrNull { it.text.equals("Пассив", true) && it.cy > dm.heightPixels * 0.8 }
+        // полноэкранная реклама: внизу нет вкладок игры; жмём безымянную кнопку в верхнем углу
+        if (tab == null && recoverTries >= 3) {
+            val c = cornerClickable()
+            if (c != null) {
+                val r = Rect()
+                c.getBoundsInScreen(r)
+                note("жму кнопку без подписи в углу (${r.width()}x${r.height()})")
+                tap(r.centerX(), r.centerY())
+                return
+            }
+            if (recoverTries % 2 == 1 && recoverTries >= 5) {
+                // кнопка «пропустить» (▶|) в этой рекламе стоит слева сверху
+                note("жму левый верхний угол вслепую")
+                tap((dm.widthPixels * 0.068).toInt(), (dm.heightPixels * 0.085).toInt())
+                return
+            }
+        }
+        if (recoverTries % 3 == 1 && tab != null) {
+            // вкладка «Пассив»
             tap(tab.cx, tab.cy)
-        } else {
-            note("не тот экран, жму «Назад»")
+        } else if (recoverTries % 3 == 2) {
+            // прокрутка списка вверх
+            gestureSwipe(
+                dm.widthPixels / 2,
+                (dm.heightPixels * 0.35).toInt(),
+                (dm.heightPixels * 0.75).toInt(),
+                400,
+                1
+            )
+        } else if (recoverTries % 3 == 0 && now - lastBackAt > 300000) {
+            // «Назад» не чаще раза в 5 минут: на главном экране он выходит из игры
+            lastBackAt = now
+            note("жму «Назад»")
             performGlobalAction(GLOBAL_ACTION_BACK)
         }
+    }
+
+    private fun unlabeled(): List<AccessibilityNodeInfo> {
+        val out = mutableListOf<AccessibilityNodeInfo>()
+        fun walk(n: AccessibilityNodeInfo?) {
+            if (n == null) return
+            val empty = n.text.isNullOrEmpty() && n.contentDescription.isNullOrEmpty()
+            if (n.isClickable && n.isVisibleToUser && empty) out.add(n)
+            for (i in 0 until n.childCount) walk(n.getChild(i))
+        }
+        walk(rootInActiveWindow)
+        return out
+    }
+
+    private fun describeNodes(list: List<AccessibilityNodeInfo>): String {
+        if (list.isEmpty()) return "нет"
+        return list.take(8).joinToString("; ") { n ->
+            val r = Rect()
+            n.getBoundsInScreen(r)
+            "${r.width()}x${r.height()}@${r.centerX()},${r.centerY()}"
+        }
+    }
+
+    private fun cornerClickable(): AccessibilityNodeInfo? {
+        val dm = resources.displayMetrics
+        var best: AccessibilityNodeInfo? = null
+        var bestD = Int.MAX_VALUE
+        for (n in unlabeled()) {
+            val r = Rect()
+            n.getBoundsInScreen(r)
+            if (r.width() !in 24..260 || r.height() !in 24..260) continue
+            if (r.centerY() > dm.heightPixels * 0.2) continue
+            val dx = minOf(r.centerX(), dm.widthPixels - r.centerX())
+            if (dx > dm.widthPixels * 0.25) continue
+            val d = dx + r.centerY()
+            if (d < bestD) {
+                bestD = d
+                best = n
+            }
+        }
+        return best
     }
 
     private fun isLauncherPkg(p: String) =
