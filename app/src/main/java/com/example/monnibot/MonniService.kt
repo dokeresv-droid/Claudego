@@ -31,6 +31,7 @@ class MonniService : AccessibilityService() {
         @Volatile var captureTop = false
         private val BADGE = Regex("^[CcСс]\\d+$")
         private val LV = Regex("^Lv\\s*\\d+")
+        private val NAME = Regex("^[A-Za-z][A-Za-z'’-]*( [A-Za-z][A-Za-z'’-]*)+$")
 
         fun note(s: String) {
             val t = SimpleDateFormat("HH:mm:ss", Locale.US).format(Date())
@@ -74,6 +75,8 @@ class MonniService : AccessibilityService() {
     private var tabAt = 0L
     private var triedMask = 0
     private var lastCaptureNote = 0L
+    private var captureStart = 0L
+    private val skipLog = HashMap<String, Long>()
 
     // возврат на рабочий экран
     private var lastTapAt = 0L
@@ -261,7 +264,7 @@ class MonniService : AccessibilityService() {
 
     private fun nameAbove(scope: List<T>, lv: T): T? =
         scope.filter {
-            !isLv(it.text) && !isBadge(it.text) && !it.text.contains("Lv ") &&
+            !isLv(it.text) && !isBadge(it.text) && !it.text.contains("Lv ") && NAME.matches(it.text) &&
                 abs(it.r.left - lv.r.left) < 60 &&
                 (lv.cy - it.cy) in 15..140
         }.maxByOrNull { it.cy }
@@ -269,7 +272,7 @@ class MonniService : AccessibilityService() {
     private fun nameOfRow(all: List<T>, rep: T): T? =
         all.filter {
             abs(it.cy - rep.cy) < 45 && it.cx < rep.cx &&
-                !isBadge(it.text) && !isReplace(it.text)
+                !isBadge(it.text) && !isReplace(it.text) && NAME.matches(it.text)
         }.minByOrNull { it.r.left }
 
     // ---------- main loop ----------
@@ -329,7 +332,9 @@ class MonniService : AccessibilityService() {
         offSince = 0L
         recoverTries = 0
         learnSeasons(all, reps)
+        if (!captureTop) captureStart = 0L
         if (captureTop) {
+            if (captureStart == 0L) captureStart = SystemClock.uptimeMillis()
             val rows = reps.mapNotNull { r -> nameOfRow(all, r)?.let { Pair(r.cy, it.text) } }
                 .sortedBy { it.first }
                 .distinctBy { it.second.lowercase() }
@@ -338,14 +343,28 @@ class MonniService : AccessibilityService() {
                 getSharedPreferences(PREFS, MODE_PRIVATE).edit()
                     .putString(KEY_TOP, names5.joinToString("\n")).apply()
                 captureTop = false
+                captureStart = 0L
                 owedSleeper = ""
                 owedSub = ""
                 note("топ запомнен: " + names5.joinToString(", "))
+            } else if (SystemClock.uptimeMillis() - captureStart > 60000) {
+                captureTop = false
+                captureStart = 0L
+                note("не смог запомнить топ за минуту, работаю по списку из поля")
             } else {
                 val t = SystemClock.uptimeMillis()
                 if (t - lastCaptureNote > 10000) {
                     lastCaptureNote = t
-                    note("вижу карточек: ${rows.size}, нужно 5; открой «Пассив» так, чтобы были видны все пять")
+                    val raw = reps.map { r ->
+                        all.filter {
+                            abs(it.cy - r.cy) < 45 && it.cx < r.cx &&
+                                !isBadge(it.text) && !isReplace(it.text)
+                        }.minByOrNull { it.r.left }?.text?.take(24) ?: "?"
+                    }
+                    note(
+                        "вижу карточек: ${rows.size}, нужно 5; читаю: " + raw.joinToString(" | ") +
+                            "; открой «Пассив» так, чтобы были видны все пять"
+                    )
                 }
                 return
             }
@@ -379,9 +398,20 @@ class MonniService : AccessibilityService() {
 
         val top = topNames()
         for (s in all.filter { it.text.equals("Спит", true) }) {
-            val rep = reps.filter { it.cy < s.cy && (s.cy - it.cy) < 250 }.maxByOrNull { it.cy } ?: continue
-            val nm = nameOfRow(all, rep) ?: continue
-            if (top.none { it.equals(nm.text, true) }) continue
+            val rep = reps.filter { it.cy < s.cy && (s.cy - it.cy) < 250 }.maxByOrNull { it.cy }
+            if (rep == null) {
+                skipNote("«Спит» есть, а кнопки «Заменить» рядом не вижу")
+                continue
+            }
+            val nm = nameOfRow(all, rep)
+            if (nm == null) {
+                skipNote("«Спит» есть, но имя в строке не прочитал")
+                continue
+            }
+            if (top.none { it.equals(nm.text, true) }) {
+                skipNote("спит ${nm.text}, его нет в списке топа")
+                continue
+            }
             sleeper = nm.text
             note("уснул $sleeper, меняю")
             tap(rep.cx, rep.cy)
@@ -489,6 +519,15 @@ class MonniService : AccessibilityService() {
             1 -> gestureSwipe(x, from, to, 500, 1)
             2 -> gestureSwipe(x, from, to, 250, 1)
             else -> gestureSwipe((dm.widthPixels * 0.8).toInt(), from, to, 800, 8)
+        }
+    }
+
+    private fun skipNote(msg: String) {
+        val t = SystemClock.uptimeMillis()
+        val last = skipLog[msg] ?: 0L
+        if (t - last > 60000) {
+            skipLog[msg] = t
+            note(msg)
         }
     }
 
